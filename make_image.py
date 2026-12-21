@@ -1,193 +1,193 @@
-import csv, io, os, json, urllib.request
-from datetime import datetime, date, timedelta, timezone
+import csv, io, os, re, urllib.request
+from datetime import datetime, timedelta, timezone
 from PIL import Image, ImageDraw, ImageFont
 
-# ---- Cấu hình (đổi qua biến môi trường) ----
-W = int(os.getenv("KINDLE_W", 1072))      # Paperwhite 3/4/Oasis: 1072x1448
-H = int(os.getenv("KINDLE_H", 1448))
-CSV_URL = os.environ["SHEET_CSV_URL"]
-COL_TASK = os.getenv("COL_TASK", "Công việc")
-COL_DUE = os.getenv("COL_DUE", "Hạn")
-COL_STATUS = os.getenv("COL_STATUS", "Trạng thái")
-DONE = {"xong", "hoàn thành", "hoan thanh", "done", "x", "true", "1", "✓"}
-LAT, LON = 21.386, 103.023                # Điện Biên Phủ
-
-S = W / 1072
+# Vẽ ngang 1448x1072 rồi xoay thành 1072x1448 cho Kindle
+W, H = 1448, 1072
+ROTATE = int(os.getenv("ROTATE", "90"))   # 90 hoặc 270 (lật chiều), 0 = không xoay
+TITLE = os.getenv("TITLE", "BÁO CÁO TIẾN ĐỘ")
 VN = timezone(timedelta(hours=7))
 now = datetime.now(VN)
 today = now.date()
 WD = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
-WD_SHORT = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
+DONE = {"xong", "hoàn thành", "đã hoàn thành", "done"}
 
 
 def font(size, bold=False):
     name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
-    for d in ("/usr/share/fonts/truetype/dejavu/", ""):
-        try:
-            return ImageFont.truetype(d + name, int(size * S))
-        except OSError:
-            pass
-    return ImageFont.load_default()
+    return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/" + name, size)
+
+
+def read_sheet():
+    """Chia sheet thành 3 khối theo dòng tiêu đề 'Bảng 1/2/3' ở cột A."""
+    raw = urllib.request.urlopen(os.environ["SHEET_CSV_URL"], timeout=30).read().decode("utf-8-sig")
+    blocks, cur = {1: [], 2: [], 3: []}, None
+    for row in csv.reader(io.StringIO(raw)):
+        a, b, c = [x.strip() for x in (row + ["", "", ""])[:3]]
+        m = re.match(r"Bảng\s*([123])", a, re.I)
+        if m:
+            cur = int(m.group(1))
+        elif cur and a:
+            blocks[cur].append((a, b, c))
+    if not raw.count("Bảng"):
+        raise SystemExit("Không thấy 'Bảng 2', 'Bảng 3' - kiểm tra lại link CSV")
+    return blocks
+
+
+def pct(s):
+    try:
+        v = float(s.replace("%", "").replace(",", "."))
+    except ValueError:
+        return 0
+    if "%" not in s and v <= 1:
+        v *= 100
+    return max(0, min(100, v))
 
 
 def parse_date(s):
-    s = (s or "").strip()
-    for f in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%y", "%d.%m.%Y"):
+    for f in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
         try:
             return datetime.strptime(s, f).date()
         except ValueError:
             pass
-    try:  # dd/mm (không có năm)
-        d = datetime.strptime(s, "%d/%m")
-        return date(today.year, d.month, d.day)
-    except ValueError:
-        return None
+    return None
 
 
-def fetch_tasks():
-    raw = urllib.request.urlopen(CSV_URL, timeout=30).read().decode("utf-8-sig")
-    tasks = []
-    for r in csv.DictReader(io.StringIO(raw)):
-        name = (r.get(COL_TASK) or "").strip()
-        if not name:
-            continue
-        if (r.get(COL_STATUS) or "").strip().lower() in DONE:
-            continue
-        tasks.append((name, parse_date(r.get(COL_DUE))))
-    tasks.sort(key=lambda t: (t[1] is None, t[1] or date.max))
-    return tasks
-
-
-WMO = {0: "Trời quang", 1: "Ít mây", 2: "Có mây", 3: "Nhiều mây",
-       45: "Sương mù", 48: "Sương mù", 51: "Mưa phùn", 53: "Mưa phùn",
-       55: "Mưa phùn", 61: "Mưa nhỏ", 63: "Mưa vừa", 65: "Mưa to",
-       80: "Mưa rào", 81: "Mưa rào", 82: "Mưa rào to",
-       95: "Dông", 96: "Dông", 99: "Dông"}
-
-
-def fetch_weather():
-    url = ("https://api.open-meteo.com/v1/forecast"
-           f"?latitude={LAT}&longitude={LON}"
-           "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
-           "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
-           "precipitation_probability_max"
-           "&timezone=Asia%2FBangkok&forecast_days=5")
-    try:
-        return json.load(urllib.request.urlopen(url, timeout=30))
-    except Exception as e:
-        print("Weather error:", e)
-        return None
-
-
-def fit(draw, text, f, maxw):
-    if draw.textlength(text, font=f) <= maxw:
+def fit(d, text, f, maxw):
+    if d.textlength(text, font=f) <= maxw:
         return text
-    while text and draw.textlength(text + "…", font=f) > maxw:
+    while text and d.textlength(text + "…", font=f) > maxw:
         text = text[:-1]
     return text + "…"
 
 
-def main():
-    tasks = fetch_tasks()
-    weather = fetch_weather()
+def right(d, x, y, text, f, fill=0):
+    d.text((x - d.textlength(text, font=f), y), text, font=f, fill=fill)
 
+
+def bar(d, x1, x2, y, h, p):
+    d.rounded_rectangle((x1, y, x2, y + h), h // 2, fill=222, outline=100)
+    if p > 0:
+        d.rounded_rectangle((x1, y, x1 + max(h, (x2 - x1) * p / 100), y + h), h // 2, fill=20)
+
+
+def panel(d, x1, x2, title):
+    d.rounded_rectangle((x1, 150, x2, 1022), 16, outline=0, width=3)
+    d.rounded_rectangle((x1, 150, x2, 214), 16, fill=0, corners=(True, True, False, False))
+    d.text((x1 + 22, 163), title, font=font(32, True), fill=255)
+
+
+def wrap(d, text, f, maxw, lines=2):
+    out = [""]
+    for w in text.split():
+        trial = (out[-1] + " " + w).strip()
+        if not out[-1] or d.textlength(trial, font=f) <= maxw:
+            out[-1] = trial
+        else:
+            out.append(w)
+    if len(out) > lines:
+        out = out[:lines - 1] + [" ".join(out[lines - 1:])]
+    return [fit(d, x, f, maxw) for x in out]
+
+
+def main():
+    s = read_sheet()
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
-    M = int(50 * S)
-    y = M
 
-    # ---- Tiêu đề ----
-    d.text((M, y), f"{WD[today.weekday()]}, {today:%d/%m/%Y}", font=font(52, True), fill=0)
-    y += int(70 * S)
-    d.text((M, y), f"Cập nhật lúc {now:%H:%M}", font=font(26), fill=90)
-    y += int(55 * S)
+    # ---- Đầu trang: Bảng 1 ----
+    info = {a.lower(): b for a, b, _ in s[1]}
+    thu = info.get("thứ") or WD[today.weekday()]
+    day = parse_date(info.get("ngày", "")) or today
+    d.text((32, 18), f"{thu}, {day:%d/%m/%Y}", font=font(60, True), fill=0)
+    if info.get("âm lịch"):
+        right(d, 1416, 22, "Âm lịch: " + info["âm lịch"], font(30))
+    d.text((32, 96), TITLE, font=font(30, True), fill=0)
+    right(d, 1416, 100, f"Cập nhật {now:%H:%M  %d/%m}", font(24), 60)
 
-    # ---- Thời tiết ----
-    d.text((M, y), "THỜI TIẾT · ĐIỆN BIÊN PHỦ", font=font(30, True), fill=0)
-    y += int(44 * S)
-    d.line((M, y, W - M, y), fill=0, width=int(4 * S))
-    y += int(14 * S)
+    # ---- Trái: Bảng 2 (0, 1 hay nhiều báo cáo đều tự dồn chỗ) ----
+    panel(d, 24, 640, "TIẾN ĐỘ BÁO CÁO")
+    cut = next((i for i, r in enumerate(s[2]) if not r[1]), len(s[2]))
+    mains = s[2][:cut][:3]
+    y = 236
+    for name, val, _ in mains:
+        v = pct(val)
+        lines = wrap(d, name, font(30, True), 450, 2)
+        for j, line in enumerate(lines):
+            d.text((44, y + 10 + j * 38), line, font=font(30, True), fill=0)
+        right(d, 620, y, f"{v:.0f}%", font(48, True))
+        y += 66 + (len(lines) - 1) * 38
+        bar(d, 44, 620, y, 30, v)
+        y += 58
 
-    if weather:
-        c = weather["current"]
-        line = (f"Hiện tại {round(c['temperature_2m'])}°C · {WMO.get(c['weather_code'], '')}"
-                f" · Ẩm {c['relative_humidity_2m']}% · Gió {round(c['wind_speed_10m'])} km/h")
-        d.text((M, y), line, font=font(30, True), fill=0)
-        y += int(55 * S)
+    details = [r for r in s[2][cut:] if r[1]]
+    heads = [r[0] for r in s[2][cut:] if not r[1]]
+    if details:
+        if mains:
+            d.line((44, y, 620, y), fill=0, width=2)
+            y += 14
+        head = heads[0] if heads else "Chi tiết"
+        d.text((44, y), fit(d, head, font(28, True), 576), font=font(28, True), fill=0)
+        y += 52
+        room = 1008 - y
+        shown = details[:max(1, room // 44)]
+        if len(details) > len(shown):   # chừa 1 dòng để báo số mục bị ẩn
+            shown = details[:max(1, room // 44 - 1)]
+            room -= 44
+            d.text((44, y + room), f"… và {len(details) - len(shown)} mục khác", font=font(28), fill=0)
+        row = min(66, room // len(shown))
+        size = 30 if row >= 58 else 26
+        for i, (name, val, _) in enumerate(shown):
+            yy = y + i * row
+            v = pct(val)
+            d.text((44, yy), fit(d, name, font(size), 240), font=font(size), fill=0)
+            bar(d, 296, 520, yy + 6, min(28, row - 18), v)
+            right(d, 620, yy, f"{v:.0f}%", font(size + 2, True))
+    if not mains and not details:
+        d.text((44, 250), "Không có báo cáo", font=font(34), fill=0)
 
-        cols = [M, M + int(190 * S), M + int(520 * S), M + int(780 * S)]
-        hf, rf = font(24, True), font(28)
-        for x, t in zip(cols, ["Ngày", "Thời tiết", "Thấp – Cao", "Mưa"]):
-            d.text((x, y), t, font=hf, fill=90)
-        y += int(38 * S)
-        dl = weather["daily"]
-        for i, ds in enumerate(dl["time"]):
-            dt = datetime.strptime(ds, "%Y-%m-%d").date()
-            label = "Hôm nay" if i == 0 else f"{WD_SHORT[dt.weekday()]} {dt:%d/%m}"
-            d.line((M, y, W - M, y), fill=170, width=1)
-            ty = y + int(8 * S)
-            d.text((cols[0], ty), label, font=rf, fill=0)
-            d.text((cols[1], ty), WMO.get(dl["weather_code"][i], "—"), font=rf, fill=0)
-            d.text((cols[2], ty),
-                   f"{round(dl['temperature_2m_min'][i])}° – {round(dl['temperature_2m_max'][i])}°C",
-                   font=rf, fill=0)
-            p = dl["precipitation_probability_max"][i]
-            d.text((cols[3], ty), f"{p}%" if p is not None else "—", font=rf, fill=0)
-            y += int(48 * S)
-        d.line((M, y, W - M, y), fill=170, width=1)
-    else:
-        d.text((M, y), "Không tải được dữ liệu thời tiết", font=font(28), fill=90)
-        y += int(50 * S)
+    # ---- Phải: Bảng 3 (cột C = ghi chú, nếu có) ----
+    panel(d, 664, 1424, "CÔNG VIỆC")
 
-    y += int(45 * S)
+    tasks = [(a, parse_date(b), c) for a, b, c in s[3] if c.lower() not in DONE]
+    tasks.sort(key=lambda t: (t[1] is None, t[1] or today))
 
-    # ---- Công việc chưa hoàn thành ----
-    d.text((M, y), f"VIỆC CHƯA HOÀN THÀNH ({len(tasks)})", font=font(30, True), fill=0)
-    y += int(44 * S)
-    d.line((M, y, W - M, y), fill=0, width=int(4 * S))
-    y += int(12 * S)
-
-    row_h = int(62 * S)
-    footer = int(60 * S)
-    max_rows = max(1, (H - y - M - footer) // row_h)
-    shown = tasks[:max_rows] if len(tasks) <= max_rows else tasks[:max_rows - 1]
-    nf, df, tf = font(30), font(26), font(24, True)
-    name_w = W - 2 * M - int(60 * S) - int(330 * S)
-
+    # Mỗi việc cao theo số dòng: tên tối đa 4 dòng, hạn nằm bên dưới
+    y = 216
+    done_count = 0
+    for i, (name, due, note) in enumerate(tasks, 1):
+        lines = wrap(d, name, font(34), 660, 4)
+        note_lines = wrap(d, note, font(28), 660, 1) if note else []
+        h = 16 + 44 * len(lines) + 38 * len(note_lines) + 58
+        limit = 1016 if i == len(tasks) else 970
+        if y + h > limit:
+            break
+        yy = y + 16
+        d.text((684, yy), f"{i}.", font=font(34, True), fill=0)
+        for line in lines:
+            d.text((740, yy), line, font=font(34), fill=0)
+            yy += 44
+        for line in note_lines:
+            d.text((740, yy), line, font=font(28), fill=50)
+            yy += 38
+        label = f"Hạn: {due:%d/%m/%Y}" if due else "Không có hạn"
+        d.text((740, yy + 4), label, font=font(30, True), fill=0)
+        if due and due < today:
+            d.rounded_rectangle((1220, yy, 1402, yy + 44), 8, fill=0)
+            d.text((1311, yy + 22), "QUÁ HẠN", font=font(26, True), fill=255, anchor="mm")
+        y += h
+        done_count = i
+        if y < 1000:
+            d.line((684, y, 1404, y), fill=150, width=2)
+    if done_count < len(tasks):
+        d.text((740, y + 8), f"… và {len(tasks) - done_count} việc khác", font=font(30), fill=0)
     if not tasks:
-        d.text((M, y + int(10 * S)), "Không còn việc nào 🎉".replace(" 🎉", ""), font=nf, fill=0)
-
-    for name, due in shown:
-        by = y + int(14 * S)
-        bs = int(26 * S)
-        d.rectangle((M, by, M + bs, by + bs), outline=0, width=int(3 * S))
-        overdue = due is not None and due < today
-        d.text((M + int(48 * S), y + int(10 * S)), fit(d, name, nf, name_w),
-               font=nf, fill=0)
-        if due:
-            delta = (due - today).days
-            d.text((W - M - int(330 * S), y + int(14 * S)), f"{due:%d/%m}", font=df, fill=0)
-            if delta < 0:
-                txt = f"QUÁ {-delta} NGÀY"
-                tw = d.textlength(txt, font=tf)
-                x1 = W - M
-                d.rectangle((x1 - tw - int(20 * S), y + int(8 * S), x1, y + int(50 * S)), fill=0)
-                d.text((x1 - tw - int(10 * S), y + int(14 * S)), txt, font=tf, fill=255)
-            else:
-                txt = "Hôm nay" if delta == 0 else f"còn {delta} ngày"
-                tw = d.textlength(txt, font=tf)
-                d.text((W - M - tw, y + int(14 * S)), txt, font=tf, fill=0 if delta <= 1 else 90)
-        else:
-            d.text((W - M - int(330 * S), y + int(14 * S)), "không hạn", font=df, fill=120)
-        y += row_h
-        d.line((M, y - 2, W - M, y - 2), fill=200, width=1)
-
-    if len(tasks) > len(shown):
-        d.text((M, y + int(10 * S)), f"… và {len(tasks) - len(shown)} việc khác",
-               font=font(26), fill=90)
+        d.text((684, 250), "Không còn việc nào", font=font(34), fill=0)
 
     os.makedirs("out", exist_ok=True)
-    img.save("out/kindle.png", optimize=True)   # PNG xám 8-bit, không alpha
+    if ROTATE:
+        img = img.rotate(ROTATE, expand=True)
+    img.save("out/kindle.png", optimize=True)
     print("OK", img.size, len(tasks), "tasks")
 
 
