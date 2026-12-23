@@ -1,4 +1,4 @@
-import csv, io, os, re, urllib.request
+import csv, io, json, os, re, urllib.request
 from datetime import datetime, timedelta, timezone
 from PIL import Image, ImageDraw, ImageFont
 
@@ -90,99 +90,102 @@ def wrap(d, text, f, maxw, lines=2):
     return [fit(d, x, f, maxw) for x in out]
 
 
+WEATHER_URL = os.getenv("WEATHER_URL") or (
+    "https://api.open-meteo.com/v1/forecast?latitude=21.386&longitude=103.023"
+    "&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max"
+    "&timezone=Asia%2FBangkok&forecast_days=1")
+
+
+def weather():
+    """Dự báo hôm nay; lỗi thì trả về None để ảnh vẫn được tạo."""
+    try:
+        w = json.load(urllib.request.urlopen(WEATHER_URL, timeout=15))["daily"]
+        lo, hi = w["temperature_2m_min"][0], w["temperature_2m_max"][0]
+        rain = w["precipitation_probability_max"][0]
+        return f"{lo:.0f}–{hi:.0f}°C · mưa {rain:.0f}%"
+    except Exception as e:
+        print("Không lấy được thời tiết:", e)
+        return None
+
+
 def main():
     s = read_sheet()
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
-
-    # ---- Đầu trang: Bảng 1 ----
     info = {a.lower(): b for a, b, _ in s[1]}
     thu = info.get("thứ") or WD[today.weekday()]
     day = parse_date(info.get("ngày", "")) or today
-    d.text((32, 18), f"{thu}, {day:%d/%m/%Y}", font=font(60, True), fill=0)
-    if info.get("âm lịch"):
-        right(d, 1416, 22, "Âm lịch: " + info["âm lịch"], font(30))
-    d.text((32, 96), TITLE, font=font(30, True), fill=0)
-    right(d, 1416, 100, f"Cập nhật {now:%H:%M  %d/%m}", font(24), 60)
-
-    # ---- Trái: Bảng 2 (0, 1 hay nhiều báo cáo đều tự dồn chỗ) ----
-    panel(d, 24, 640, "TIẾN ĐỘ BÁO CÁO")
-    cut = next((i for i, r in enumerate(s[2]) if not r[1]), len(s[2]))
-    mains = s[2][:cut][:3]
-    y = 236
-    for name, val, _ in mains:
-        v = pct(val)
-        lines = wrap(d, name, font(30, True), 450, 2)
-        for j, line in enumerate(lines):
-            d.text((44, y + 10 + j * 38), line, font=font(30, True), fill=0)
-        right(d, 620, y, f"{v:.0f}%", font(48, True))
-        y += 66 + (len(lines) - 1) * 38
-        bar(d, 44, 620, y, 30, v)
-        y += 58
-
-    details = [r for r in s[2][cut:] if r[1]]
-    heads = [r[0] for r in s[2][cut:] if not r[1]]
-    if details:
-        if mains:
-            d.line((44, y, 620, y), fill=0, width=2)
-            y += 14
-        head = heads[0] if heads else "Chi tiết"
-        d.text((44, y), fit(d, head, font(28, True), 576), font=font(28, True), fill=0)
-        y += 52
-        room = 1008 - y
-        shown = details[:max(1, room // 44)]
-        if len(details) > len(shown):   # chừa 1 dòng để báo số mục bị ẩn
-            shown = details[:max(1, room // 44 - 1)]
-            room -= 44
-            d.text((44, y + room), f"… và {len(details) - len(shown)} mục khác", font=font(28), fill=0)
-        row = min(66, room // len(shown))
-        size = 30 if row >= 58 else 26
-        for i, (name, val, _) in enumerate(shown):
-            yy = y + i * row
-            v = pct(val)
-            d.text((44, yy), fit(d, name, font(size), 240), font=font(size), fill=0)
-            bar(d, 296, 520, yy + 6, min(28, row - 18), v)
-            right(d, 620, yy, f"{v:.0f}%", font(size + 2, True))
-    if not mains and not details:
-        d.text((44, 250), "Không có báo cáo", font=font(34), fill=0)
-
-    # ---- Phải: Bảng 3 (cột C = ghi chú, nếu có) ----
-    panel(d, 664, 1424, "CÔNG VIỆC")
-
     tasks = [(a, parse_date(b), c) for a, b, c in s[3] if c.lower() not in DONE]
     tasks.sort(key=lambda t: (t[1] is None, t[1] or today))
 
-    # Mỗi việc cao theo số dòng: tên tối đa 4 dòng, hạn nằm bên dưới
-    y = 216
-    done_count = 0
-    for i, (name, due, note) in enumerate(tasks, 1):
-        lines = wrap(d, name, font(34), 660, 4)
-        note_lines = wrap(d, note, font(28), 660, 1) if note else []
-        h = 16 + 44 * len(lines) + 38 * len(note_lines) + 58
-        limit = 1016 if i == len(tasks) else 970
-        if y + h > limit:
+    # ---- Đầu trang ----
+    d.rectangle((0, 0, W, 140), fill=0)
+    d.text((32, 54), f"{thu}, {day:%d/%m}", font=font(56, True), fill=255, anchor="lm")
+    if info.get("âm lịch"):
+        d.text((32, 110), "Âm lịch " + info["âm lịch"], font=font(24), fill=190, anchor="lm")
+    wx = weather()
+    if wx:
+        d.text((696, 52), "Điện Biên Phủ", font=font(26), fill=210, anchor="mm")
+        d.text((696, 98), wx, font=font(28, True), fill=255, anchor="mm")
+    late = sum(1 for t in tasks if t[1] and t[1] < today)
+    now_n = sum(1 for t in tasks if t[1] == today)
+    d.text((1416, 52), f"{late} quá hạn · {now_n} hôm nay", font=font(36, True), fill=255, anchor="rm")
+    d.text((1416, 100), f"Cập nhật {now:%H:%M}", font=font(24), fill=190, anchor="rm")
+
+    # ---- Trái: vòng tiến độ + xếp hạng người chậm nhất ----
+    cut = next((i for i, r in enumerate(s[2]) if not r[1]), len(s[2]))
+    mains = s[2][:cut][:2]
+    for i, (name, val, _) in enumerate(mains):
+        cx, cy, r, v = (326 if len(mains) == 1 else 170 + i * 300), 290, 112, pct(val)
+        box = (cx - r, cy - r, cx + r, cy + r)
+        d.ellipse(box, outline=215, width=30)
+        if v:
+            d.arc(box, -90, -90 + 3.6 * v, fill=0, width=30)
+        d.text((cx, cy), f"{v:.0f}%", font=font(54, True), fill=0, anchor="mm")
+        for j, line in enumerate(wrap(d, name, font(28, True), 280, 2)):
+            d.text((cx, 432 + j * 36), line, font=font(28, True), fill=0, anchor="mm")
+
+    details = sorted((r for r in s[2][cut:] if r[1]), key=lambda r: pct(r[1]), reverse=True)
+    heads = [r[0] for r in s[2][cut:] if not r[1]]
+    if details:
+        d.line((32, 500, 620, 500), fill=0, width=3)
+        d.text((32, 516), fit(d, heads[0] if heads else "Chi tiết", font(28, True), 588), font=font(28, True), fill=0)
+        row = min(66, 480 // len(details))
+        for i, (name, val, _) in enumerate(details):
+            y, v = 580 + i * row, pct(val)
+            d.text((32, y), fit(d, name, font(30), 220), font=font(30), fill=0, anchor="lm")
+            bar(d, 270, 505, y - 14, 28, v)
+            d.text((620, y), f"{v:.0f}%", font=font(32, True), fill=0, anchor="rm")
+
+    # ---- Phải: công việc, số ngày nằm trong ô bên trái ----
+    d.line((652, 164, 652, 1048), fill=0, width=3)
+    y = 164
+    for i, (name, due, note) in enumerate(tasks):
+        lines = wrap(d, name, font(38, True), 610, 2)
+        h = max(124, 62 + 48 * len(lines))
+        if y + h > (1048 if i == len(tasks) - 1 else 1000):
+            d.text((684, y + 8), f"… và {len(tasks) - i} việc khác", font=font(30), fill=0)
             break
-        yy = y + 16
-        d.text((684, yy), f"{i}.", font=font(34, True), fill=0)
+        box = (680, y + 8, 796, y + 108)
+        n = (due - today).days if due else None
+        if n is not None and n < 0:
+            d.rounded_rectangle(box, 14, fill=0)
+            big, small, ink = str(-n), "ngày trễ", 255
+        else:
+            d.rounded_rectangle(box, 14, outline=0, width=7 if n == 0 else 2)
+            big, small, ink = ("!", "hôm nay", 0) if n == 0 else (("–", "chưa hạn", 0) if n is None else (str(n), "ngày nữa", 0))
+        d.text((738, y + 46), big, font=font(48, True), fill=ink, anchor="mm")
+        d.text((738, y + 86), small, font=font(21), fill=ink, anchor="mm")
+        yy = y + 10
         for line in lines:
-            d.text((740, yy), line, font=font(34), fill=0)
-            yy += 44
-        for line in note_lines:
-            d.text((740, yy), line, font=font(28), fill=50)
-            yy += 38
-        label = f"Hạn: {due:%d/%m/%Y}" if due else "Không có hạn"
-        d.text((740, yy + 4), label, font=font(30, True), fill=0)
-        if due and due < today:
-            d.rounded_rectangle((1220, yy, 1402, yy + 44), 8, fill=0)
-            d.text((1311, yy + 22), "QUÁ HẠN", font=font(26, True), fill=255, anchor="mm")
+            d.text((824, yy), line, font=font(38, True), fill=0)
+            yy += 48
+        sub = f"Hạn {due:%d/%m}" if due else "Không có hạn"
+        d.text((824, yy + 4), fit(d, sub + (f" · {note}" if note else ""), font(29), 590), font=font(29), fill=60)
         y += h
-        done_count = i
-        if y < 1000:
-            d.line((684, y, 1404, y), fill=150, width=2)
-    if done_count < len(tasks):
-        d.text((740, y + 8), f"… và {len(tasks) - done_count} việc khác", font=font(30), fill=0)
+        d.line((680, y - 8, 1416, y - 8), fill=190, width=2)
     if not tasks:
-        d.text((684, 250), "Không còn việc nào", font=font(34), fill=0)
+        d.text((684, 200), "Không còn việc nào", font=font(34), fill=0)
 
     os.makedirs("out", exist_ok=True)
     if ROTATE:
